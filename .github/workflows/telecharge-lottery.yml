@@ -21,7 +21,7 @@ jobs:
         entrant:
           - Brother
           - entrant-2
-          - entrant-3
+          - Anika Fraser
 
     environment: ${{ matrix.entrant }}
 
