@@ -5,23 +5,28 @@
     "enabled": false
   },
   {
-    "name": "Schmigadoon",
-    "url": "https://lottery.broadwaydirect.com/show/schmigadoon-ny/",
-    "enabled": false
-  },
-  {
-    "name": "The Lost Boys",
-    "url": "https://lottery.broadwaydirect.com/show/dbh-nyc/",
+    "name": "Blue Man Group: A New Holiday Surprise",
+    "url": "https://lottery.broadwaydirect.com/show/blue-man-group-ny/",
     "enabled": true
   },
   {
     "name": "The Lion King",
+    "url": "https://lottery.broadwaydirect.com/show/the-lion-king/",
+    "enabled": true
+  },
+  {
+    "name": "The Lost Boys",
     "url": "https://lottery.broadwaydirect.com/show/lost-boys/",
     "enabled": true
   },
   {
     "name": "MJ",
     "url": "https://lottery.broadwaydirect.com/show/mj-ny/",
+    "enabled": true
+  },
+  {
+    "name": "Schmigadoon!",
+    "url": "https://lottery.broadwaydirect.com/show/schmigadoon-ny/",
     "enabled": true
   },
   {
