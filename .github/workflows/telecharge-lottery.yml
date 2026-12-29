@@ -15,6 +15,16 @@ jobs:
     timeout-minutes: 60
     runs-on: ubuntu-latest
 
+    strategy:
+      fail-fast: false
+      matrix:
+        entrant:
+          - Brother
+          - entrant-2
+          - entrant-3
+
+    environment: ${{ matrix.entrant }}
+
     # ✅ Use Playwright's official container (already has browsers + deps)
     container:
       image: mcr.microsoft.com/playwright:v1.56.0-jammy # pin a tested version
