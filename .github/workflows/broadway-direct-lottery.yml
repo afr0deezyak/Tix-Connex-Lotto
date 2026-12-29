@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         entrant:
-          - entrant-1
+          - Brother
           - entrant-2
           - entrant-3
 
