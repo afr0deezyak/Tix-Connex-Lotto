@@ -66,7 +66,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: name: playwright-report-telecharge${{ matrix.entrant }}
+          name: playwright-report-telecharge${{ matrix.entrant }}
           path: playwright-report/
           retention-days: 30
           compression-level: 6
