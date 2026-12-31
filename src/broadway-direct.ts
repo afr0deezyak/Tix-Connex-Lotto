@@ -243,6 +243,8 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
   console.log(`✅ Found ${validHrefs.length} open lottery entry link(s) - proceeding with submission`);
 
   let submissionSuccess = false;
+  let submissionUnconfirmed = false;
+  let pendingEmailVerification = false;
   let submissionError: string | undefined;
   let allEntriesClosed = true;
   let attemptedSubmissions = 0;
@@ -457,6 +459,7 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
         await handleCookieConsent(page);
       } catch (error) {
         console.warn(`⚠️  Failed to open modal with trigger ${i + 1}: ${error.message}`);
+        submissionUnconfirmed = true;
         // Do not attempt a different drawing when this trigger fails.
         continue;
       }
@@ -925,11 +928,10 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
 
     // Check for success indicators (shorter timeout since we already waited)
     const successIndicators = [
-      page.getByText(/success|thank you|entered|submitted|you're entered|you are entered|entry received/i),
-      page.locator('[class*="success"], [class*="alert-success"], [id*="success"]'),
+      page.getByText(/you're entered|you are entered|entry received|successfully entered|entry submitted/i),
     ];
 
-    const hasSuccessIndicator = await Promise.race(
+    const hasSuccessIndicator = await Promise.all(
       successIndicators.map(async (indicator) => {
         try {
           const element = await indicator.first();
@@ -943,11 +945,11 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
           return false;
         }
       })
-    ).catch(() => false);
+    ).then((results) => results.some(Boolean)).catch(() => false);
     
     // If we got a successful response, consider it a success even without visible indicator
     if (wasSuccessful && hasSubmissionIndicator) {
-      console.log(`✅ Form submission successful (response received)`);
+      console.log(`ℹ️ Submission response received (confirmation required)`);
     }
 
     // Check for error messages
@@ -956,7 +958,7 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       page.getByText(/error|invalid|failed|try again|already entered|duplicate/i),
     ];
 
-    const hasErrorIndicator = await Promise.race(
+    const hasErrorIndicator = await Promise.all(
       errorIndicators.map(async (indicator) => {
         try {
           const element = await indicator.first();
@@ -970,7 +972,7 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
           return false;
         }
       })
-    ).catch(() => false);
+    ).then((results) => results.some(Boolean)).catch(() => false);
     
     // Also check page content for any messages
     const pageContent = await page.content();
@@ -1021,7 +1023,7 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
     
     // If we have a successful response but no visible success indicator, still consider it successful
     if (wasSuccessful && hasSubmissionIndicator && !hasSuccessIndicator) {
-      console.log(`✅ Submission successful based on response, even without visible success message`);
+      console.log(`⚠️ Response received without visible confirmation`);
     }
 
     // Check for confirmation page ("YOU'RE ALMOST DONE!") after submission
@@ -1091,6 +1093,10 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       }
     }
 
+    // A network response or navigation is not proof of an accepted lottery entry.
+    if (isConfirmationPage) pendingEmailVerification = true;
+    wasSuccessful = !isConfirmationPage && hasSuccessIndicator && !hasErrorIndicator;
+    if (!wasSuccessful) submissionUnconfirmed = true;
     if (wasSuccessful) {
       submissionSuccess = true;
       console.log(`✅ Entry ${i + 1} submitted successfully!`);
@@ -1674,11 +1680,10 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
 
       // Check for success indicators (same as modal approach)
       const successIndicators = [
-        page.getByText(/success|thank you|entered|submitted|you're entered|you are entered|entry received/i),
-        page.locator('[class*="success"], [class*="alert-success"], [id*="success"]'),
-      ];
+        page.getByText(/you're entered|you are entered|entry received|successfully entered|entry submitted/i),
+        ];
 
-      const hasSuccessIndicator = await Promise.race(
+      const hasSuccessIndicator = await Promise.all(
         successIndicators.map(async (indicator) => {
           try {
             const element = await indicator.first();
@@ -1692,14 +1697,14 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
             return false;
           }
         })
-      ).catch(() => false);
+      ).then((results) => results.some(Boolean)).catch(() => false);
 
       const errorIndicators = [
         page.locator('[class*="error"], [class*="alert-danger"], [role="alert"], [id*="error"]'),
         page.getByText(/error|invalid|failed|try again|already entered|duplicate/i),
       ];
 
-      const hasErrorIndicator = await Promise.race(
+      const hasErrorIndicator = await Promise.all(
         errorIndicators.map(async (indicator) => {
           try {
             const element = await indicator.first();
@@ -1713,7 +1718,7 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
             return false;
           }
         })
-      ).catch(() => false);
+      ).then((results) => results.some(Boolean)).catch(() => false);
       
       const currentUrl = page.url();
       const urlChanged = currentUrl !== formUrl;
@@ -1740,6 +1745,10 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
         wasSuccessful = hasSuccessIndicator && !hasErrorIndicator;
       }
 
+      // A network response or navigation is not proof of an accepted lottery entry.
+      if (isConfirmationPage) pendingEmailVerification = true;
+      wasSuccessful = !isConfirmationPage && hasSuccessIndicator && !hasErrorIndicator;
+      if (!wasSuccessful) submissionUnconfirmed = true;
       if (wasSuccessful) {
         submissionSuccess = true;
       } else if (!submissionSuccess) {
@@ -1761,11 +1770,21 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
   await page.close();
 
   // If all entries were closed, return closed status
-  if (allEntriesClosed && attemptedSubmissions === 0) {
+  if (!submissionUnconfirmed && allEntriesClosed && attemptedSubmissions === 0) {
     return {
       success: false,
       message: "All lottery entries are closed",
       reason: "closed",
+    };
+  }
+
+  if (submissionUnconfirmed) {
+    return {
+      success: false,
+      message: pendingEmailVerification
+        ? "One or more entries require email verification; check confirmation before retrying"
+        : "One or more drawings could not be confirmed; review before retrying",
+      reason: "failed",
     };
   }
 
