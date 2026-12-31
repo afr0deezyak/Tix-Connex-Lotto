@@ -43,7 +43,7 @@ function filterShows(shows: ShowConfig[]): ShowConfig[] {
 
   return shows.filter((show) => {
     const showName = show.name.toLowerCase();
-    const urlLower = show.url.toLowerCase();
+    const urlLower = (show.url ?? "").toLowerCase();
 
     return filterTerms.some((term) => {
       return showName.includes(term) || urlLower.includes(term);
