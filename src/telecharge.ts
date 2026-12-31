@@ -486,7 +486,8 @@ async function navigateToLotteryPage(iframe: Page): Promise<boolean> {
 async function enterLotteryForShow(
   iframe: Page,
   showName: string,
-  numTickets: string
+  numTickets: string,
+  attemptedEvents: Set<string>
 ): Promise<{ success: boolean; message: string }> {
   try {
     console.log(`🎭 Looking for lottery entry for: ${showName}`);
@@ -535,6 +536,11 @@ async function enterLotteryForShow(
       };
     }
 
+    if (attemptedEvents.has(eventId)) {
+      return { success: false, message: `Duplicate drawing skipped; verify prior attempt for: ${showName}` };
+    }
+    attemptedEvents.add(eventId);
+
     // Check if already entered (look for .{eventId}-entered div that's visible)
     const enteredDiv = showElement.locator(`.${eventId}-entered`).first();
     const isEntered = await enteredDiv.isVisible({ timeout: 1000 }).catch(() => false);
@@ -564,22 +570,7 @@ async function enterLotteryForShow(
       await enterButton.click();
       console.log(`✅ Clicked Enter button for ${showName}`);
     } else {
-      // Try calling the JavaScript function directly
-      await iframe.evaluate(
-        ({ eventId, numTickets }) => {
-          // Set tickets first if selector exists
-          const ticketSelect = document.getElementById(`tickets_${eventId}`) as HTMLSelectElement;
-          if (ticketSelect) {
-            ticketSelect.value = numTickets;
-          }
-          // Call enter_event function
-          if (typeof (window as any).enter_event === "function") {
-            (window as any).enter_event(eventId);
-          }
-        },
-        { eventId, numTickets }
-      );
-      console.log(`✅ Called enter_event(${eventId}) for ${showName}`);
+      return { success: false, message: `Entry button unavailable; no submission attempted for: ${showName}` };
     }
 
     // Wait for AJAX response
@@ -590,11 +581,7 @@ async function enterLotteryForShow(
     const pageText = (await iframe.textContent("body").catch(() => "")) || "";
     const lowerText = pageText.toLowerCase();
 
-    const hasSuccess =
-      enteredAfter ||
-      lowerText.includes("lottery entered") ||
-      lowerText.includes("entry received") ||
-      lowerText.includes("successfully entered");
+    const hasSuccess = enteredAfter;
 
     if (hasSuccess) {
       console.log(`✅ Successfully entered lottery for: ${showName}`);
@@ -612,9 +599,9 @@ async function enterLotteryForShow(
       };
     }
 
-    // If we can't determine, assume success
+    // Uncertain attempts need manual verification; do not retry or report success.
     return {
-      success: true,
+      success: false,
       message: `Lottery entry attempted for: ${showName} (confirmation unclear)`,
     };
   } catch (error) {
@@ -717,11 +704,11 @@ export async function telecharge({
     // Enter lotteries for each enabled show
     const results: Array<{ show: string; success: boolean; message: string }> = [];
     let allSuccess = true;
-    let anySuccess = false;
+    const attemptedEvents = new Set<string>();
 
     for (const show of showsToEnter) {
       const numTickets = (show.num_tickets || userInfo.numberOfTickets).toString();
-      const result = await enterLotteryForShow(iframe, show.name, numTickets);
+      const result = await enterLotteryForShow(iframe, show.name, numTickets, attemptedEvents);
       
       results.push({
         show: show.name,
@@ -729,11 +716,7 @@ export async function telecharge({
         message: result.message,
       });
 
-      if (result.success) {
-        anySuccess = true;
-      } else {
-        allSuccess = false;
-      }
+      if (!result.success) allSuccess = false;
 
       // Small delay between entries
       await iframe.waitForTimeout(1000);
@@ -742,8 +725,8 @@ export async function telecharge({
     // Build result message
     const successCount = results.filter((r) => r.success).length;
     const totalCount = results.length;
-    const message = `Entered ${successCount}/${totalCount} lotteries: ${results
-      .map((r) => `${r.show} (${r.success ? "✓" : "✗"})`)
+    const message = `Confirmed or previously entered ${successCount}/${totalCount} lotteries: ${results
+      .map((r) => r.message)
       .join(", ")}`;
 
     if (allSuccess) {
@@ -752,12 +735,7 @@ export async function telecharge({
         message,
         reason: "submitted",
       };
-    } else if (anySuccess) {
-      return {
-        success: true,
-        message,
-        reason: "submitted",
-      };
+
     } else {
       return {
         success: false,
@@ -776,4 +754,3 @@ export async function telecharge({
     await page.close();
   }
 }
-
