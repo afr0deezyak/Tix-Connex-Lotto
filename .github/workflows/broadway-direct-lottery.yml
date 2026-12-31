@@ -6,8 +6,14 @@ on:
     - cron: "01 14 * * *"
   workflow_dispatch: # allow manual runs for debugging
 
+# Prevent simultaneous runs for the same provider.
+concurrency:
+  group: broadway-direct-lottery
+  cancel-in-progress: false
+
 jobs:
   lottery:
+    if: github.ref == 'refs/heads/main'
     timeout-minutes: 60
     runs-on: ubuntu-latest
 
@@ -61,8 +67,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-report-${{ matrix.entrant }}
+          name: playwright-report-broadway-direct-${{ matrix.entrant }}-${{ github.run_attempt }}
           path: playwright-report/
           retention-days: 30
           compression-level: 6
-          overwrite: true
+          overwrite: false
