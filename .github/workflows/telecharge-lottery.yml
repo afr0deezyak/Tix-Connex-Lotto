@@ -1,17 +1,18 @@
 name: Telecharge Lottery
 on:
   schedule:
-    # Run every day at 12:01 AM Eastern Time (midnight + 1 minute)
-    # Note: GitHub Actions cron is in UTC and doesn't adjust for DST
-    # EDT (Mar-Nov): 12:01 AM EDT = 04:01 UTC
-    # EST (Nov-Mar): 12:01 AM EST = 05:01 UTC
-    # We use 04:01 UTC to catch EDT, which will run at 11:01 PM EST in winter
-    # (still acceptable as lottery opens at midnight)
-    - cron: "01 04 * * *"
+    # 05:01 UTC = 12:01 AM EST or 1:01 AM EDT
+    - cron: "01 05 * * *"
   workflow_dispatch: # allow manual runs for debugging
+
+# Prevent simultaneous runs for the same provider.
+concurrency:
+  group: telecharge-lottery
+  cancel-in-progress: false
 
 jobs:
   lottery:
+    if: github.ref == 'refs/heads/main'
     timeout-minutes: 60
     runs-on: ubuntu-latest
 
@@ -66,9 +67,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: playwright-report-telecharge${{ matrix.entrant }}
+          name: playwright-report-telecharge-${{ matrix.entrant }}-${{ github.run_attempt }}
           path: playwright-report/
           retention-days: 30
           compression-level: 6
-          overwrite: true
-
+          overwrite: false
