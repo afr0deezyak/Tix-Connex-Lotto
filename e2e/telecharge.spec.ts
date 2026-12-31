@@ -22,13 +22,11 @@ function loadShows(): ShowConfig[] {
     const showsPath = join(__dirname, "../telecharge/showsToEnter.json");
     const showsData = JSON.parse(readFileSync(showsPath, "utf-8"));
     if (!Array.isArray(showsData)) {
-      console.error("❌ showsToEnter.json must contain a JSON array");
-      return [];
+      throw new Error("showsToEnter.json must contain a JSON array");
     }
     return showsData;
   } catch (error) {
-    console.error(`❌ Error loading shows: ${error}`);
-    return [];
+    throw new Error(`Invalid Telecharge show configuration: ${error}`);
   }
 }
 
@@ -101,7 +99,7 @@ test("Enter all Telecharge lotteries", async ({}, testInfo) => {
 
   try {
     // Prepare shows list (only name and num_tickets are needed)
-    const showsToEnter = shows.map((show) => ({
+    const showsToEnter = enabledShows.map((show) => ({
       name: show.name,
       num_tickets: show.num_tickets,
     }));
@@ -113,7 +111,8 @@ test("Enter all Telecharge lotteries", async ({}, testInfo) => {
     } else if (result.reason === "closed") {
       console.log(`ℹ️  ${result.message}`);
     } else {
-      console.log(`❌ ${result.message}`);
+      console.error(`❌ ${result.message}`);
+      throw new Error("Telecharge has failed or unconfirmed entries; review the run log before retrying.");
     }
 
     // Keep browser open for a bit to see the result (unless in CI or KEEP_BROWSER_OPEN is not set)
@@ -131,4 +130,3 @@ test("Enter all Telecharge lotteries", async ({}, testInfo) => {
     }
   }
 });
-
