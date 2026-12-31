@@ -181,7 +181,26 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
   ).catch(() => []);
 
   // Filter out null/empty hrefs
-  const validHrefs = hrefs.filter((href) => href && href.trim() !== "");
+  // A drawing can appear in multiple links. Identify it by the provider's lottery ID.
+  const drawingKey = (href: string | null): string | null => {
+    if (!href) return null;
+    try {
+      const entryUrl = new URL(href, url);
+      const lotteryId = entryUrl.searchParams.get("lottery");
+      return entryUrl.origin === new URL(url).origin && lotteryId
+        ? lotteryId
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  const seenHrefs = new Set<string>();
+  const validHrefs = hrefs.filter((href) => {
+    const key = drawingKey(href);
+    if (!key || seenHrefs.has(key)) return false;
+    seenHrefs.add(key);
+    return true;
+  });
   console.log(`🔍 Found ${validHrefs.length} valid entry link(s) after filtering`);
 
   if (validHrefs.length === 0) {
@@ -304,13 +323,22 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
   }
 
   // Combine potential entry triggers, prioritizing "Enter Now" buttons
-  const entryTriggers = [...filteredEnterNowElements, ...filteredEnterElements];
+  const entryTriggers = [];
+  const seenTriggers = new Set<string>();
+  for (const trigger of [...filteredEnterNowElements, ...filteredEnterElements]) {
+    const href = await trigger.getAttribute("href").catch(() => null);
+    const key = drawingKey(href);
+    if (!key || seenTriggers.has(key)) continue;
+    seenTriggers.add(key);
+    entryTriggers.push(trigger);
+  }
   
   console.log(`🔍 Found ${entryTriggers.length} valid entry trigger(s) on page (${filteredEnterNowElements.length} "Enter Now" buttons)`);
 
   // If we have entry triggers on the page, try clicking them to open modals
   // Otherwise, navigate to the hrefs as before
   const useModalApproach = entryTriggers.length > 0;
+  const attemptedDrawings = new Set<string>();
   
   if (useModalApproach) {
     console.log("📋 Using modal approach - clicking buttons/links to open forms");
@@ -334,6 +362,12 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
         
         // Get the href before clicking (in case it's a link that navigates)
         const triggerHref = await trigger.getAttribute("href").catch(() => null);
+        const key = drawingKey(triggerHref);
+        if (!key || attemptedDrawings.has(key)) {
+          console.log("Skipping unidentifiable or previously attempted drawing");
+          continue;
+        }
+        attemptedDrawings.add(key);
         const isPopupLink = triggerHref?.includes("window=popup") || triggerHref?.includes("enter-lottery");
         const originalUrl = page.url();
         
@@ -412,9 +446,6 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
               : new URL(triggerHref, page.url()).toString();
             await page.goto(fullUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
             await page.waitForTimeout(500);
-          } else if (i < validHrefs.length && validHrefs[i]) {
-            await page.goto(validHrefs[i]!, { waitUntil: "domcontentloaded", timeout: 60000 });
-            await page.waitForTimeout(500);
           } else {
             continue;
           }
@@ -426,12 +457,8 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
         await handleCookieConsent(page);
       } catch (error) {
         console.warn(`⚠️  Failed to open modal with trigger ${i + 1}: ${error.message}`);
-        // Fall back to href navigation
-        if (i < validHrefs.length && validHrefs[i]) {
-          await page.goto(validHrefs[i]!, { waitUntil: "networkidle", timeout: 60000 });
-        } else {
-          continue;
-        }
+        // Do not attempt a different drawing when this trigger fails.
+        continue;
       }
       
       // Now check if form is available (either in modal or on page)
@@ -829,33 +856,8 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       // Dismiss cookie banner one more time right before click (it might have reappeared)
       await handleCookieConsent(page);
       
-      try {
-        // Use force click from the start to bypass cookie banner interception
-        await enterButton.click({ force: true, timeout: 10000 });
-        console.log("✅ Enter button clicked (forced to bypass interceptors)");
-    } catch (error) {
-        console.warn(`⚠️  Force click failed: ${error.message}`);
-        // If force click fails, try JavaScript click
-        try {
-          await enterButton.evaluate((el) => {
-            if (el instanceof HTMLElement) {
-              el.click();
-            }
-          });
-          console.log("✅ Enter button clicked (via JavaScript)");
-        } catch (jsError) {
-          try {
-            // Last resort: Submit form directly
-            await form.evaluate((formEl) => {
-              (formEl as HTMLFormElement).submit();
-            });
-            console.log("✅ Form submitted directly");
-          } catch (submitError) {
-            console.error(`❌ Failed to click/submit: ${submitError.message}`);
-            throw submitError;
-          }
-      }
-    }
+      // Submit once; an ambiguous click failure needs manual verification, not another click.
+      await enterButton.click({ timeout: 10000 });
 
     // Wait for form submission response (with a reasonable timeout)
     const response = await Promise.race([
@@ -1582,35 +1584,9 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       // Dismiss cookie banner again before clicking (it might have reappeared)
       await handleCookieConsent(page);
       
-      try {
-        await enterButton.scrollIntoViewIfNeeded();
-        await page.waitForTimeout(200);
-        await enterButton.click({ timeout: 10000 });
-        console.log("✅ Enter button clicked");
-      } catch (error) {
-        console.warn(`⚠️  Initial click failed: ${error.message}`);
-        try {
-          await enterButton.click({ force: true });
-          console.log("✅ Enter button clicked (forced)");
-        } catch (forceError) {
-          try {
-            await enterButton.evaluate((el) => {
-              if (el instanceof HTMLElement) el.click();
-            });
-            console.log("✅ Enter button clicked (via JavaScript)");
-          } catch (jsError) {
-            try {
-              await form.evaluate((formEl) => {
-                (formEl as HTMLFormElement).submit();
-              });
-              console.log("✅ Form submitted directly");
-            } catch (submitError) {
-              console.error(`❌ Failed to click/submit: ${submitError.message}`);
-              throw submitError;
-            }
-          }
-        }
-      }
+      // Submit once. Do not retry an uncertain submission.
+      await enterButton.scrollIntoViewIfNeeded();
+      await enterButton.click({ timeout: 10000 });
 
       // Wait for form submission response (same logic as modal approach)
       const response = await formSubmissionPromise;
