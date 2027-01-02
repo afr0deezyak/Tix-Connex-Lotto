@@ -2,7 +2,7 @@ name: Telecharge Lottery
 on:
   schedule:
     # 05:01 UTC = 12:01 AM EST or 1:01 AM EDT
-    - cron: "01 05 * * *"
+    - cron: "14 05 * * *"
   workflow_dispatch: # allow manual runs for debugging
 
 # Prevent simultaneous runs for the same provider.
