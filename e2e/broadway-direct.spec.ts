@@ -171,7 +171,11 @@ urls.forEach((url) => {
     try {
       const result = await broadwayDirect({ browser, userInfo, url });
 
-      if (result.success) {
+      if (result.reason === 'review' || result.reason === 'history') {
+        testInfo.annotations.push({ type: result.reason, description: result.message });
+        console.warn('::warning::Broadway Direct - ' + showName.replace(/[^a-z0-9 -]/gi, '') + ' - ' + result.message);
+        test.skip(true, result.message);
+      } else if (result.success) {
         console.log(
           `✅ Successfully completed lottery signup for: ${showName}`
         );
