@@ -1,5 +1,6 @@
 import type { Browser, Page } from "playwright";
 import type { UserInfo, LotteryResult, TelechargeLogin } from "./types";
+import { classifyEntry, ticketCount, summarizeEntries, historyConfig, openHistory, type EntryResult } from "./telecharge-safety";
 
 /**
  * Login to Telecharge
@@ -24,7 +25,12 @@ async function loginToTelecharge(
     const iframeSelector = 'iframe#st-window';
     
     // Wait for iframe element to exist
-    await page.waitForSelector(iframeSelector, { timeout: 30000 });
+    try {
+      await page.waitForSelector(iframeSelector, { timeout: 30000 });
+    } catch {
+      console.warn("Telecharge login frame unavailable. Check the provider manually; no credentials were submitted.");
+      return { success: false, iframe: null };
+    }
     
     // Wait a bit for iframe to start loading
     await page.waitForTimeout(2000);
@@ -157,46 +163,14 @@ async function loginToTelecharge(
     await page.waitForTimeout(3000);
     await iframe.waitForLoadState("networkidle", { timeout: 30000 });
 
-    // Check if login was successful (check iframe content)
-    const pageText = (await iframe.textContent("body").catch(() => "")) || "";
-    const lowerText = pageText.toLowerCase();
-
-    const loginFailed =
-      lowerText.includes("invalid") ||
-      lowerText.includes("incorrect") ||
-      lowerText.includes("error") ||
-      lowerText.includes("try again") ||
-      lowerText.includes("password") && lowerText.includes("wrong");
-
-    if (loginFailed) {
-      console.log("❌ Login failed - invalid credentials or error");
+    // A closed modal alone is not proof of authentication.
+    const modalStillOpen = await iframe.locator('#st_login_container').isVisible().catch(() => true);
+    const signedIn = await iframe.getByRole("link", { name: /^(sign out|log out|logout)$/i }).first().isVisible().catch(() => false);
+    if (modalStillOpen || !signedIn) {
+      console.warn("Telecharge authentication unconfirmed. Verify the account manually; no drawing entry attempted.");
       return { success: false, iframe: null };
     }
-
-    // Check for success indicators - modal should close and we should see account/dashboard content (check iframe)
-    const modalStillOpen = await iframe.locator('#st_login_container').isVisible({ timeout: 2000 }).catch(() => false);
-    
-    if (modalStillOpen) {
-      console.log("⚠️  Login modal still open - login may have failed");
-      return { success: false, iframe: null };
-    }
-
-    // Check for success indicators
-    const loginSuccess =
-      !lowerText.includes("sign in") ||
-      !lowerText.includes("login") ||
-      lowerText.includes("welcome") ||
-      lowerText.includes("account") ||
-      lowerText.includes("dashboard") ||
-      lowerText.includes("stats");
-
-    if (loginSuccess) {
-      console.log("✅ Successfully logged in to Telecharge");
-      return { success: true, iframe };
-    }
-
-    // If we can't determine, assume success if modal closed
-    console.log("✅ Login appears successful (modal closed)");
+    console.log("Successfully logged in to Telecharge");
     return { success: true, iframe };
   } catch (error) {
     console.log(`❌ Error during login: ${error}`);
@@ -487,129 +461,49 @@ async function enterLotteryForShow(
   iframe: Page,
   showName: string,
   numTickets: string,
-  attemptedEvents: Set<string>
-): Promise<{ success: boolean; message: string }> {
+  attemptedEvents: Set<string>,
+  loginEmail: string,
+  history: Awaited<ReturnType<typeof openHistory>>
+): Promise<EntryResult> {
+  let finish: ((status: EntryResult["status"]) => Promise<void>) | null = null;
+  let attempted = false;
   try {
-    console.log(`🎭 Looking for lottery entry for: ${showName}`);
-
-    // Find the lottery show by name
-    // The show title is in .lottery_show_title with class st_uppercase
-    const showTitles = await iframe.locator(".lottery_show_title").all();
-    
-    let eventId: string | null = null;
-    let showElement: any = null;
-
-    for (const titleElement of showTitles) {
-      const titleText = (await titleElement.textContent()) || "";
-      const normalizedTitle = titleText.trim().toUpperCase();
-      const normalizedShowName = showName.toUpperCase();
-
-      // Check if the title matches (exact match or contains)
-      if (
-        normalizedTitle === normalizedShowName ||
-        normalizedTitle.includes(normalizedShowName) ||
-        normalizedShowName.includes(normalizedTitle)
-      ) {
-        // Find the parent .lottery_show div
-        showElement = titleElement.locator("xpath=ancestor::div[contains(@class, 'lottery_show')][1]").first();
-        
-        // Extract event ID from the Enter button's onclick attribute
-        // The button has onclick="enter_event(39453)" where 39453 is the event_id
-        const enterButton = showElement.locator('a[onclick*="enter_event"]').first();
-        const onclickAttr = await enterButton.getAttribute("onclick").catch(() => "");
-        
-        if (onclickAttr) {
-          const match = onclickAttr.match(/enter_event\((\d+)\)/);
-          if (match && match[1]) {
-            eventId = match[1];
-            console.log(`✅ Found show "${showName}" with event ID: ${eventId}`);
-            break;
-          }
-        }
-      }
+    const candidates = [];
+    for (const title of await iframe.locator(".lottery_show_title").all()) {
+      if ((await title.textContent() || "").trim().toLowerCase() !== showName.trim().toLowerCase()) continue;
+      candidates.push(title.locator("xpath=ancestor::div[contains(concat(' ', normalize-space(@class), ' '), ' lottery_show ')][1]"));
     }
-
-    if (!eventId || !showElement) {
-      return {
-        success: false,
-        message: `Could not find lottery entry for show: ${showName}`,
-      };
-    }
-
-    if (attemptedEvents.has(eventId)) {
-      return { success: false, message: `Duplicate drawing skipped; verify prior attempt for: ${showName}` };
-    }
+    if (!candidates.length) return { status: "unavailable", message: "No matching drawing: " + showName };
+    if (candidates.length !== 1) return { status: "review", message: "Multiple matching drawings; verify manually: " + showName };
+    const showElement = candidates[0];
+    const button = showElement.locator('a[onclick*="enter_event"]');
+    if (await button.count() !== 1) return { status: "review", message: "Drawing identifier unavailable: " + showName };
+    const eventId = (await button.getAttribute("onclick") || "").match(/enter_event\((\d+)\)/)?.[1];
+    if (!eventId) return { status: "review", message: "Unrecognized drawing identifier: " + showName };
+    if (attemptedEvents.has(eventId)) return { status: "review", message: "Duplicate drawing skipped: " + showName };
     attemptedEvents.add(eventId);
-
-    // Check if already entered (look for .{eventId}-entered div that's visible)
-    const enteredDiv = showElement.locator(`.${eventId}-entered`).first();
-    const isEntered = await enteredDiv.isVisible({ timeout: 1000 }).catch(() => false);
-    
-    if (isEntered) {
-      console.log(`ℹ️  Already entered lottery for: ${showName}`);
-      return {
-        success: true,
-        message: `Already entered lottery for: ${showName}`,
-      };
-    }
-
-    // Set number of tickets if there's a selector
-    const ticketSelector = showElement.locator(`#tickets_${eventId}`).first();
-    const ticketSelectorVisible = await ticketSelector.isVisible({ timeout: 2000 }).catch(() => false);
-    
-    if (ticketSelectorVisible) {
-      await ticketSelector.selectOption(numTickets);
-      console.log(`✅ Set tickets to ${numTickets} for ${showName}`);
-    }
-
-    // Click the Enter button or call enter_event directly
-    const enterButton = showElement.locator('a[onclick*="enter_event"]').first();
-    const enterButtonVisible = await enterButton.isVisible({ timeout: 2000 }).catch(() => false);
-    
-    if (enterButtonVisible) {
-      await enterButton.click();
-      console.log(`✅ Clicked Enter button for ${showName}`);
-    } else {
-      return { success: false, message: `Entry button unavailable; no submission attempted for: ${showName}` };
-    }
-
-    // Wait for AJAX response
-    await iframe.waitForTimeout(2000);
-
-    // Check if entry was successful (look for success message or entered state)
-    const enteredAfter = await enteredDiv.isVisible({ timeout: 3000 }).catch(() => false);
-    const pageText = (await iframe.textContent("body").catch(() => "")) || "";
-    const lowerText = pageText.toLowerCase();
-
-    const hasSuccess = enteredAfter;
-
-    if (hasSuccess) {
-      console.log(`✅ Successfully entered lottery for: ${showName}`);
-      return {
-        success: true,
-        message: `Successfully entered lottery for: ${showName}`,
-      };
-    }
-
-    // Check for error messages
-    if (lowerText.includes("error") || lowerText.includes("sorry")) {
-      return {
-        success: false,
-        message: `Error entering lottery for: ${showName}`,
-      };
-    }
-
-    // Uncertain attempts need manual verification; do not retry or report success.
-    return {
-      success: false,
-      message: `Lottery entry attempted for: ${showName} (confirmation unclear)`,
-    };
-  } catch (error) {
-    console.log(`❌ Error entering lottery for ${showName}: ${error}`);
-    return {
-      success: false,
-      message: `Error: ${error}`,
-    };
+    // CSS attribute selector works even when the class starts with a digit.
+    const entered = showElement.locator('[class~="' + eventId + '-entered"]').first();
+    if (await entered.isVisible()) return { status: "already_entered", message: "Already entered: " + showName };
+    if (!(await button.isVisible()) || !(await button.isEnabled())) return { status: "unavailable", message: "Entry unavailable: " + showName };
+    const tickets = showElement.locator("#tickets_" + eventId).first();
+    if (await tickets.isVisible()) await tickets.selectOption(numTickets);
+    // Persist a reservation before clicking; a prior or uncertain attempt is never retried.
+    finish = await history.reserve(loginEmail, eventId, showName);
+    if (!finish) return { status: "review", message: "Existing private history record; verify manually: " + showName };
+    attempted = true;
+    await button.click();
+    await entered.waitFor({ state: "visible", timeout: 5000 }).catch(() => {});
+    const observed = await entered.isVisible().catch(() => false);
+    const status = classifyEntry(observed, attempted, false);
+    const saveResult = finish;
+    finish = null; // Do not retry an ambiguous history write.
+    await saveResult(status);
+    return { status, message: status + ": " + showName };
+  } catch {
+    // The reservation remains in place if an error occurs after the click.
+    if (finish && attempted) await finish("review").catch(() => {});
+    return { status: attempted ? "review" : "failed", message: (attempted ? "Unconfirmed attempt: " : "Pre-entry error: ") + showName };
   }
 }
 
@@ -627,6 +521,8 @@ export async function telecharge({
   login: TelechargeLogin;
   shows: Array<{ name: string; num_tickets?: number }>;
 }): Promise<LotteryResult> {
+  // Fail closed before contacting the lottery provider if private history is unavailable.
+  const history = await openHistory(historyConfig(process.env));
   const page = await browser.newPage();
 
   try {
@@ -664,8 +560,8 @@ export async function telecharge({
     }
 
     // Wait for lottery shows to load
-    await iframe.waitForSelector(".lottery_show", { timeout: 30000 });
-    await iframe.waitForTimeout(2000);
+    const emptyMessage = iframe.getByText(/no drawings are available at this time|please check back at midnight for more drawings/i).first();
+    await iframe.locator(".lottery_show").first().or(emptyMessage).waitFor({ state: "visible", timeout: 30000 });
 
     // Check if lotteries are available
     const pageText = (await iframe.textContent("body").catch(() => "")) || "";
@@ -686,8 +582,7 @@ export async function telecharge({
 
     // Filter shows - skip shows with num_tickets: 0
     const showsToEnter = shows.filter((show) => {
-      const numTickets = show.num_tickets ?? userInfo.numberOfTickets;
-      return numTickets > 0;
+      return Number(ticketCount(show.num_tickets, userInfo.numberOfTickets)) > 0;
     });
 
     if (showsToEnter.length === 0) {
@@ -701,48 +596,18 @@ export async function telecharge({
 
     console.log(`\n🎯 Entering lotteries for ${showsToEnter.length} show(s) (${shows.length - showsToEnter.length} disabled)`);
 
-    // Enter lotteries for each enabled show
-    const results: Array<{ show: string; success: boolean; message: string }> = [];
-    let allSuccess = true;
+    const results: EntryResult[] = [];
     const attemptedEvents = new Set<string>();
-
     for (const show of showsToEnter) {
-      const numTickets = (show.num_tickets || userInfo.numberOfTickets).toString();
-      const result = await enterLotteryForShow(iframe, show.name, numTickets, attemptedEvents);
-      
-      results.push({
-        show: show.name,
-        success: result.success,
-        message: result.message,
-      });
-
-      if (!result.success) allSuccess = false;
-
-      // Small delay between entries
-      await iframe.waitForTimeout(1000);
+      const result = await enterLotteryForShow(iframe, show.name, ticketCount(show.num_tickets, userInfo.numberOfTickets), attemptedEvents, login.email, history);
+      results.push(result);
+      console.log(result.message);
     }
-
-    // Build result message
-    const successCount = results.filter((r) => r.success).length;
-    const totalCount = results.length;
-    const message = `Confirmed or previously entered ${successCount}/${totalCount} lotteries: ${results
-      .map((r) => r.message)
-      .join(", ")}`;
-
-    if (allSuccess) {
-      return {
-        success: true,
-        message,
-        reason: "submitted",
-      };
-
-    } else {
-      return {
-        success: false,
-        message,
-        reason: "failed",
-      };
-    }
+    const counts = summarizeEntries(results);
+    const message = "Telecharge results: " + JSON.stringify(counts);
+    if (counts.review || counts.failed) return { success: false, reason: "failed", message };
+    if (!counts.confirmed && !counts.already_entered) return { success: false, reason: "closed", message };
+    return { success: true, reason: "submitted", message };
   } catch (error) {
     console.log(`❌ Error entering lotteries: ${error}`);
     return {
