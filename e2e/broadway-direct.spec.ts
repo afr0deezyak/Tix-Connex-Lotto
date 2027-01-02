@@ -207,11 +207,6 @@ urls.forEach((url) => {
         // Keep browser open indefinitely
         await new Promise(() => {});
       }
-    } catch (error) {
-      // Log the error for debugging
-      console.error(`❌ Test error for ${showName}:`, error);
-      // Re-throw to fail the test
-      throw error;
     } finally {
       if (browser) {
         await browser.close();
