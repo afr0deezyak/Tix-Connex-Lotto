@@ -171,7 +171,11 @@ urls.forEach((url) => {
     try {
       const result = await broadwayDirect({ browser, userInfo, url });
 
-      if (result.success) {
+      if (result.reason === 'review' || result.reason === 'history') {
+        testInfo.annotations.push({ type: result.reason, description: result.message });
+        console.warn('::warning::Broadway Direct - ' + showName.replace(/[^a-z0-9 -]/gi, '') + ' - ' + result.message);
+        test.skip(true, result.message);
+      } else if (result.success) {
         console.log(
           `✅ Successfully completed lottery signup for: ${showName}`
         );
@@ -203,11 +207,6 @@ urls.forEach((url) => {
         // Keep browser open indefinitely
         await new Promise(() => {});
       }
-    } catch (error) {
-      // Log the error for debugging
-      console.error(`❌ Test error for ${showName}:`, error);
-      // Re-throw to fail the test
-      throw error;
     } finally {
       if (browser) {
         await browser.close();

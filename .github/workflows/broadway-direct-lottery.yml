@@ -19,6 +19,8 @@ jobs:
 
     strategy:
       fail-fast: false
+      # Serialize writes to the private history branch.
+      max-parallel: 1
       matrix:
         entrant:
           - Brother
@@ -55,6 +57,9 @@ jobs:
       - name: Run Broadway Direct lottery
         env:
           CI: true
+          BD_HISTORY_REPO: ${{ secrets.BD_HISTORY_REPO }}
+          BD_HISTORY_KEY: ${{ secrets.BD_HISTORY_KEY }}
+          BD_HISTORY_TOKEN: ${{ secrets.BD_HISTORY_TOKEN }}
           FIRST_NAME: ${{ secrets.FIRST_NAME }}
           LAST_NAME: ${{ secrets.LAST_NAME }}
           NUMBER_OF_TICKETS: ${{ secrets.NUMBER_OF_TICKETS }}
@@ -64,7 +69,12 @@ jobs:
           DOB_YEAR: ${{ secrets.DOB_YEAR }}
           ZIP: ${{ secrets.ZIP }}
           COUNTRY: ${{ secrets.COUNTRY }}
-        run: npx playwright test e2e/broadway-direct.spec.ts
+        run: |
+          if [ -z "$BD_HISTORY_REPO" ] || [ -z "$BD_HISTORY_TOKEN" ] || [ -z "$BD_HISTORY_KEY" ]; then
+            echo "::error::Configure the private drawing history secrets before running."
+            exit 1
+          fi
+          npx playwright test e2e/broadway-direct.spec.ts --workers=1
 
       - name: Upload Playwright report
         if: always()

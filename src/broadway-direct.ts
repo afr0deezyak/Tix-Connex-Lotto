@@ -1,7 +1,61 @@
+import { createHmac } from 'node:crypto';
+import { appendFileSync } from 'node:fs';
+
+type Outcome = 'confirmed' | 'verification_required' | 'unconfirmed' | 'already_entered' | 'captcha_required' | 'rejected';
+
+export function classifyDrawing(success: boolean, verification: boolean, error: boolean, detail: string): Outcome {
+  if (/captcha (?:is )?required|invalid captcha/i.test(detail)) return 'captcha_required';
+  if (/already (?:been )?entered|duplicate entry/i.test(detail)) return 'already_entered';
+  if (error && /invalid|required|rejected|not eligible/i.test(detail)) return 'rejected';
+  if (verification) return 'verification_required';
+  return success && !error ? 'confirmed' : 'unconfirmed';
+}
+
+// Configure a separate initialized PRIVATE owner/repo and a fine-grained
+// contents token restricted to it. Keep the HMAC key stable across runs.
+// A create-only PUT reserves the drawing. Never retry an ambiguous write.
+async function reserveDrawing(email: string, id: string, show: string) {
+  const { BD_HISTORY_REPO: repo, BD_HISTORY_TOKEN: token, BD_HISTORY_KEY: secret } = process.env;
+  if (!repo || !token || !secret || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !email.trim()) {
+    throw new Error('Set BD_HISTORY_REPO, BD_HISTORY_TOKEN and BD_HISTORY_KEY before submitting');
+  }
+  const api = 'https://api.github.com/repos/' + repo;
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  const request = (path: string, options: RequestInit = {}) => fetch(api + path, {
+    ...options, headers, redirect: 'error', signal: AbortSignal.timeout(12000),
+  });
+  const metadata = await request('');
+  if (!metadata.ok || (await metadata.json()).private !== true) throw new Error('Private history unavailable');
+  const key = createHmac('sha256', secret).update(JSON.stringify(['broadway-direct', email.trim().toLowerCase(), id])).digest('hex');
+  const path = '/contents/drawings/' + key + '.json';
+  const record = { provider: 'broadway-direct', drawing: id, show, run: process.env.GITHUB_RUN_ID, reservedAt: new Date().toISOString() };
+  const save = (status: Outcome | 'reserved', sha?: string) => request(path, {
+    method: 'PUT', body: JSON.stringify({ sha, message: 'Record drawing ' + status,
+      content: Buffer.from(JSON.stringify({ ...record, status, updatedAt: new Date().toISOString() })).toString('base64') }),
+  });
+  const existing = await request(path);
+  if (existing.ok) return null;
+  if (existing.status !== 404) throw new Error('Cannot check drawing history');
+  const created = await save('reserved');
+  if (created.status !== 201) throw new Error('Drawing reservation failed. Check private history before retrying.');
+  const sha = (await created.json()).content?.sha;
+  if (!sha) throw new Error('Missing reservation version');
+  return async (status: Outcome) => {
+    const saved = await save(status, sha);
+    if (!saved.ok) throw new Error('Result write failed. Reservation retained for review.');
+  };
+}
+
+function reportDrawing(show: string, id: string, status: string) {
+  const label = [show, id, status].map(value => value.replace(/[^a-zA-Z0-9 _.-]/g, '_')).join(' | ');
+  console.log('Broadway Direct | ' + label);
+  if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, '- ' + label + '\n');
+}
+
 export type LotteryResult = {
   success: boolean;
   message: string;
-  reason?: "closed" | "no_entries" | "submitted" | "failed" | "error";
+  reason?: "closed" | "no_entries" | "submitted" | "failed" | "error" | "review" | "history";
 };
 
 /**
@@ -244,8 +298,9 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
 
   let submissionSuccess = false;
   let submissionUnconfirmed = false;
-  let pendingEmailVerification = false;
-  let submissionError: string | undefined;
+  let rejected = false;
+  let historySkipped = false;
+  const show = new URL(url).pathname.split('/').filter(Boolean).pop() || 'show';
   let allEntriesClosed = true;
   let attemptedSubmissions = 0;
 
@@ -351,6 +406,7 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       
       console.log(`\n📝 Processing entry ${i + 1} of ${entryTriggers.length}...`);
       
+      let drawingId = '';
       try {
         // Always dismiss cookie banner first (it can reappear)
         await handleCookieConsent(page);
@@ -369,6 +425,7 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
           console.log("Skipping unidentifiable or previously attempted drawing");
           continue;
         }
+        drawingId = key;
         attemptedDrawings.add(key);
         const isPopupLink = triggerHref?.includes("window=popup") || triggerHref?.includes("enter-lottery");
         const originalUrl = page.url();
@@ -459,7 +516,8 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
         await handleCookieConsent(page);
       } catch (error) {
         console.warn(`⚠️  Failed to open modal with trigger ${i + 1}: ${error.message}`);
-        submissionUnconfirmed = true;
+        reportDrawing(show, drawingId, 'could_not_open');
+        rejected = true;
         // Do not attempt a different drawing when this trigger fails.
         continue;
       }
@@ -485,6 +543,7 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
         } catch {
           // Ignore
         }
+        reportDrawing(show, drawingId, 'closed');
         continue;
       }
 
@@ -501,12 +560,13 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
         } catch {
           // Ignore
         }
+        reportDrawing(show, drawingId, 'form_unavailable');
         continue;
       }
 
       // If we get here, we found an open entry form
       allEntriesClosed = false;
-      attemptedSubmissions++;
+
       
       // Handle cookie consent that might appear in the modal (do this after form is visible)
       await handleCookieConsent(page);
@@ -778,6 +838,13 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       }
     });
 
+      const finish = await reserveDrawing(userInfo.email, drawingId, show);
+      if (!finish) {
+        historySkipped = true;
+        reportDrawing(show, drawingId, 'skipped_existing_record');
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+        continue;
+      }
     // Set up waiting for the actual form submission response
       // Also watch for navigation and DOM changes that indicate submission
       const formSubmissionPromise = Promise.race([
@@ -860,7 +927,14 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       await handleCookieConsent(page);
       
       // Submit once; an ambiguous click failure needs manual verification, not another click.
-      await enterButton.click({ timeout: 10000 });
+      attemptedSubmissions++;
+      try {
+        await enterButton.click({ timeout: 10000 });
+      } catch (error) {
+        reportDrawing(show, drawingId, 'unconfirmed');
+        await finish('unconfirmed');
+        throw error;
+      }
 
     // Wait for form submission response (with a reasonable timeout)
     const response = await Promise.race([
@@ -958,6 +1032,10 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       page.getByText(/error|invalid|failed|try again|already entered|duplicate/i),
     ];
 
+    const visibleErrors = (await Promise.all(errorIndicators.map(async locator => {
+      const first = locator.first();
+      return await first.isVisible().catch(() => false) ? await first.innerText().catch(() => '') : '';
+    }))).join(' ');
     const hasErrorIndicator = await Promise.all(
       errorIndicators.map(async (indicator) => {
         try {
@@ -1094,29 +1172,12 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
     }
 
     // A network response or navigation is not proof of an accepted lottery entry.
-    if (isConfirmationPage) pendingEmailVerification = true;
-    wasSuccessful = !isConfirmationPage && hasSuccessIndicator && !hasErrorIndicator;
-    if (!wasSuccessful) submissionUnconfirmed = true;
-    if (wasSuccessful) {
-      submissionSuccess = true;
-      console.log(`✅ Entry ${i + 1} submitted successfully!`);
-    } else if (!submissionSuccess) {
-      // Only set error if we haven't had a success yet
-      if (hasErrorIndicator) {
-        const errorText = await errorIndicators[0]
-          .first()
-          .textContent()
-          .catch(() => "Unknown error");
-        submissionError = errorText;
-        console.warn(`⚠️  Entry ${i + 1} submission failed: ${errorText}`);
-      } else if (!response) {
-        submissionError = "No form submission response detected";
-        console.warn(`⚠️  Entry ${i + 1}: No form submission response detected`);
-      } else {
-        submissionError = "Form submission may have failed";
-        console.warn(`⚠️  Entry ${i + 1}: Form submission may have failed`);
-      }
-    }
+      const status = classifyDrawing(hasSuccessIndicator, Boolean(isConfirmationPage), hasErrorIndicator, visibleErrors);
+      reportDrawing(show, drawingId, status);
+      await finish(status);
+      if (status === 'confirmed') submissionSuccess = true;
+      else if (status === 'rejected' || status === 'captcha_required') rejected = true;
+      else submissionUnconfirmed = true;
 
     // If we successfully submitted, we can optionally skip remaining entries
     // (Some users might want to submit to all lotteries, so we continue by default)
@@ -1293,6 +1354,8 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       if (!href) {
         continue;
       }
+      const drawingId = drawingKey(href);
+      if (!drawingId) throw new Error('Missing drawing ID');
       await page.goto(href, { waitUntil: "networkidle", timeout: 60000 });
 
       // Check if lottery is closed on the form page
@@ -1309,6 +1372,7 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
 
       if (isFormPageClosed) {
         console.log("ℹ️  Lottery is closed on form page - skipping entry");
+        reportDrawing(show, drawingId, 'closed');
         continue;
       }
 
@@ -1318,12 +1382,13 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       
       if (!isFormAvailable) {
         console.log("ℹ️  Form is not available - lottery may be closed");
+        reportDrawing(show, drawingId, 'form_unavailable');
         continue;
       }
 
       // If we get here, we found an open entry form
       allEntriesClosed = false;
-      attemptedSubmissions++;
+
 
       await firstNameField.waitFor({ timeout: 30000 });
       await page.getByLabel("First Name").fill(userInfo.firstName);
@@ -1535,6 +1600,13 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       const formUrl = page.url();
       const form = page.locator("form").first();
 
+      const finish = await reserveDrawing(userInfo.email, drawingId, show);
+      if (!finish) {
+        historySkipped = true;
+        reportDrawing(show, drawingId, 'skipped_existing_record');
+        
+        continue;
+      }
       // Set up form submission detection (same as modal approach)
       const formSubmissionPromise = Promise.race([
         page
@@ -1592,7 +1664,14 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       
       // Submit once. Do not retry an uncertain submission.
       await enterButton.scrollIntoViewIfNeeded();
-      await enterButton.click({ timeout: 10000 });
+      attemptedSubmissions++;
+      try {
+        await enterButton.click({ timeout: 10000 });
+      } catch (error) {
+        reportDrawing(show, drawingId, 'unconfirmed');
+        await finish('unconfirmed');
+        throw error;
+      }
 
       // Wait for form submission response (same logic as modal approach)
       const response = await formSubmissionPromise;
@@ -1704,6 +1783,10 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
         page.getByText(/error|invalid|failed|try again|already entered|duplicate/i),
       ];
 
+    const visibleErrors = (await Promise.all(errorIndicators.map(async locator => {
+      const first = locator.first();
+      return await first.isVisible().catch(() => false) ? await first.innerText().catch(() => '') : '';
+    }))).join(' ');
       const hasErrorIndicator = await Promise.all(
         errorIndicators.map(async (indicator) => {
           try {
@@ -1746,21 +1829,12 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
       }
 
       // A network response or navigation is not proof of an accepted lottery entry.
-      if (isConfirmationPage) pendingEmailVerification = true;
-      wasSuccessful = !isConfirmationPage && hasSuccessIndicator && !hasErrorIndicator;
-      if (!wasSuccessful) submissionUnconfirmed = true;
-      if (wasSuccessful) {
-        submissionSuccess = true;
-      } else if (!submissionSuccess) {
-        if (hasErrorIndicator) {
-          const errorText = await errorIndicators[0].first().textContent().catch(() => "Unknown error");
-          submissionError = errorText;
-        } else if (!response) {
-          submissionError = "No form submission response detected";
-        } else {
-          submissionError = "Form submission may have failed";
-        }
-      }
+      const status = classifyDrawing(hasSuccessIndicator, Boolean(isConfirmationPage), hasErrorIndicator, visibleErrors);
+      reportDrawing(show, drawingId, status);
+      await finish(status);
+      if (status === 'confirmed') submissionSuccess = true;
+      else if (status === 'rejected' || status === 'captcha_required') rejected = true;
+      else submissionUnconfirmed = true;
 
       const breakTime = Math.floor(Math.random() * 1000) + 1;
       await page.waitForTimeout(breakTime);
@@ -1769,36 +1843,10 @@ export async function broadwayDirect({ browser, userInfo, url }): Promise<Lotter
 
   await page.close();
 
-  // If all entries were closed, return closed status
-  if (!submissionUnconfirmed && allEntriesClosed && attemptedSubmissions === 0) {
-    return {
-      success: false,
-      message: "All lottery entries are closed",
-      reason: "closed",
-    };
-  }
-
-  if (submissionUnconfirmed) {
-    return {
-      success: false,
-      message: pendingEmailVerification
-        ? "One or more entries require email verification; check confirmation before retrying"
-        : "One or more drawings could not be confirmed; review before retrying",
-      reason: "failed",
-    };
-  }
-
-  if (submissionSuccess) {
-    return {
-      success: true,
-      message: "Lottery entry submitted successfully",
-      reason: "submitted",
-    };
-  } else {
-    return {
-      success: false,
-      message: submissionError || "Failed to submit lottery entry",
-      reason: "failed",
-    };
-  }
+  if (rejected) return { success: false, reason: 'failed', message: 'A drawing was rejected or could not open. See summary.' };
+  if (submissionUnconfirmed) return { success: false, reason: 'review', message: 'Check receipts or verification requests before retrying.' };
+  if (historySkipped) return { success: false, reason: 'history', message: 'Existing drawing records skipped. Check private history.' };
+  if (submissionSuccess) return { success: true, reason: 'submitted', message: 'Confirmed on screen' };
+  if (allEntriesClosed && attemptedSubmissions === 0) return { success: false, reason: 'closed', message: 'No open forms found' };
+  return { success: false, reason: 'error', message: 'No result recorded' };
 }
