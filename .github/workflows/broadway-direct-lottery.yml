@@ -25,6 +25,9 @@ jobs:
           - entrant-2
           - Anika Fraser
           - MK
+          - 1020
+          - Mellow
+          - Patty
           
 
     environment: ${{ matrix.entrant }}
