@@ -1,14 +1,10 @@
-import { test } from "@playwright/test";
-import { chromium } from "playwright-extra";
-import stealthPlugin from "puppeteer-extra-plugin-stealth";
+import { test, chromium } from "@playwright/test";
 import { readFileSync } from "fs";
 import { join } from "path";
 import { getUserInfo, getTelechargeLogin } from "../src/get-user-info";
 import { telecharge } from "../src/telecharge";
+import { ticketCount, historyConfig } from "../src/telecharge-safety";
 
-// Load the stealth plugin
-const stealth = stealthPlugin();
-chromium.use(stealth);
 
 interface ShowConfig {
   name: string;
@@ -23,6 +19,9 @@ function loadShows(): ShowConfig[] {
     const showsData = JSON.parse(readFileSync(showsPath, "utf-8"));
     if (!Array.isArray(showsData)) {
       throw new Error("showsToEnter.json must contain a JSON array");
+    }
+    for (const show of showsData) {
+      if (!show || typeof show.name !== "string" || !show.name.trim() || (show.num_tickets !== undefined && ![0, 1, 2].includes(show.num_tickets))) throw new Error("Invalid show name or ticket quantity");
     }
     return showsData;
   } catch (error) {
@@ -64,16 +63,27 @@ if (shows.length === 0) {
 
 // Run a single test that enters all lotteries at once
 test("Enter all Telecharge lotteries", async ({}, testInfo) => {
-  const userInfo = getUserInfo(process.env);
+  let userInfo: ReturnType<typeof getUserInfo>;
+  let login: ReturnType<typeof getTelechargeLogin>;
+  try {
+    userInfo = getUserInfo(process.env);
+    login = getTelechargeLogin(process.env);
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(userInfo.email) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(login.email)) throw new Error("Invalid email");
+    const { year, month, day } = userInfo.dateOfBirth;
+    const dob = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+    if (dob.getUTCFullYear() !== Number(year) || dob.getUTCMonth() !== Number(month) - 1 || dob.getUTCDate() !== Number(day) || dob >= new Date()) throw new Error("Invalid birth date");
+  } catch {
+    throw new Error("Entrant configuration invalid; check environment-specific secret values.");
+  }
   
   // Filter shows - only include those with num_tickets > 0
   const enabledShows = shows.filter((show) => {
-    const numTickets = show.num_tickets ?? parseInt(userInfo.numberOfTickets);
+    const numTickets = Number(ticketCount(show.num_tickets, userInfo.numberOfTickets));
     return numTickets > 0;
   });
   
   const disabledShows = shows.filter((show) => {
-    const numTickets = show.num_tickets ?? parseInt(userInfo.numberOfTickets);
+    const numTickets = Number(ticketCount(show.num_tickets, userInfo.numberOfTickets));
     return numTickets === 0;
   });
 
@@ -92,7 +102,11 @@ test("Enter all Telecharge lotteries", async ({}, testInfo) => {
     return;
   }
 
-  const login = getTelechargeLogin(process.env);
+  if (process.env.TC_DRY_RUN !== "false" || process.env.TC_LIVE_ENABLED !== "true") {
+    console.log("DRY RUN: entrant fields and show configuration validated; no provider contact or entry attempted.");
+    return;
+  }
+  historyConfig(process.env);
   const browser = await chromium.launch({
     headless: process.env.CI ? true : false,
   });

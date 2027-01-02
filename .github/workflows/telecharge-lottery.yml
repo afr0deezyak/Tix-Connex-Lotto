@@ -1,9 +1,14 @@
 name: Telecharge Lottery
 on:
   schedule:
-    # 05:01 UTC = 12:01 AM EST or 1:01 AM EDT
+    # 05:14 UTC = 12:14 AM EST or 1:14 AM EDT
     - cron: "14 05 * * *"
-  workflow_dispatch: # allow manual runs for debugging
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate configuration only; do not contact Telecharge"
+        type: boolean
+        default: true
 
 # Prevent simultaneous runs for the same provider.
 concurrency:
@@ -18,13 +23,15 @@ jobs:
 
     strategy:
       fail-fast: false
+      # Serialize private drawing history writes.
+      max-parallel: 1
       matrix:
         entrant:
           - Brother
           - entrant-2
           - Anika Fraser
           - MK
-          - 1020
+          - "1020"
           - Mellow
           - Patty
 
@@ -53,6 +60,12 @@ jobs:
       - name: Run Telecharge lottery
         env:
           CI: true
+          TC_LIVE_ENABLED: ${{ vars.TELECHARGE_LIVE_ENABLED }}
+          TC_DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) || vars.TELECHARGE_LIVE_ENABLED != 'true' }}
+          # Reuse the existing private history store with a separate provider namespace.
+          TC_HISTORY_REPO: ${{ secrets.BD_HISTORY_REPO }}
+          TC_HISTORY_TOKEN: ${{ secrets.BD_HISTORY_TOKEN }}
+          TC_HISTORY_KEY: ${{ secrets.BD_HISTORY_KEY }}
           FIRST_NAME: ${{ secrets.FIRST_NAME }}
           LAST_NAME: ${{ secrets.LAST_NAME }}
           NUMBER_OF_TICKETS: ${{ secrets.NUMBER_OF_TICKETS }}
